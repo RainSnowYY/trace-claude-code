@@ -1,0 +1,9 @@
+{
+  "name": "trace",
+  "version": "0.2.0",
+  "description": "痕迹 · Claude Code 版：写文件前自动拍点，改坏了能退；说「改好了」要么挂机器检查，要么明说未验证。",
+  "author": {
+    "name": "RainSnowYY"
+  },
+  "license": "MIT"
+}
