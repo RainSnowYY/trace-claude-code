@@ -1,9 +1,10 @@
-// 痕迹 · Claude Code 版（trace）0.1.0
+// 痕迹 · Claude Code 版（trace）0.2.1
 // 翻译自 DSH 插件 dsh-tracepoint 0.8.x。搬过来的是三件事：
 //   一、写文件之前自动拍点（只拍这一个文件，拍过的不重复拍）
 //   二、trace_anchor / trace_verify / trace_attempt 三个工具
-//   三、轮末记账：这一轮写过文件却一条检查都没跑，只记下来，不往对话里塞消息
-//      （2026-11-27 他定的：那条"叫住"会挤正文，还得额外回一条。规矩改成常驻在门牌第 2 条。）
+//   三、轮末记账＋不刷屏的兜底：写过文件却没验 → PostToolUse / UserPromptSubmit 用
+//      additionalContext 把提醒塞进模型上下文（不进正文、不多回一轮）。旧版 $.prompt.submit
+//      会挤正文，2026-11-27 去掉；同日雨要回兜底，小智改成注入式（文案沿用旧叫住词）。
 // 没搬过来的是 DSH 的 trace_learn（学"我写完→他改过"），这版还没有对话级数据，先不做。
 //
 // 规矩：任何一步失败都静默跳过，绝不挡住写文件本身。
@@ -442,10 +443,13 @@ export const register = (on: any) => {
   let wrote = new Set<string>()
   let verified = false
   let nudged = false
+  let postInjected = false // 本轮 PostToolUse 已贴过提醒（一轮一次，防复读）
+  let pendingNudge = '' // 轮末欠账文案；下一句话进来时由 UserPromptSubmit 注入一次即清
 
   const resetTurn = () => {
     wrote = new Set<string>()
     verified = false
+    postInjected = false
   }
 
   on('session.start', async ($: any, e: any, next: any) => {
@@ -548,20 +552,59 @@ export const register = (on: any) => {
     })
   }
 
-  // 三、轮末记账：写过文件、一条检查都没跑 → 只把这一笔记下来，不往对话里塞任何东西。
-  // 以前这里会 $.prompt.submit 叫住一次，那条会占他的正文、还逼我多回一轮，2026-11-27 去掉了。
+  // 三、轮末记账：写过文件、一条检查都没跑 → 记 debug 一笔＋欠账 pendingNudge，
+  // 等雨的下一句话进来时由 classic.UserPromptSubmit 把提醒塞进模型上下文（不进正文、不多回一轮）。
+  // 旧版 $.prompt.submit 会占他的正文、还逼我多回一轮，2026-11-27 去掉；2026-11-27 改版成 additionalContext 注入。
   on('turn.complete', async ($: any, e: any, next: any) => {
     const result = await next(e)
     const isSubagent = Boolean(e?.agentId)
-    if (!isSubagent && wrote.size > 0 && !verified && !nudged) {
-      nudged = true
-      try {
-        await $.ui.log(`这一轮改过 ${wrote.size} 个文件，没有跑检查`, { to: 'debug' })
-      } catch {
-        /* 记不下来也不挡这一轮 */
+    if (!isSubagent && wrote.size > 0 && !verified) {
+      if (!nudged) {
+        nudged = true
+        try {
+          await $.ui.log(`这一轮改过 ${wrote.size} 个文件，没有跑检查`, { to: 'debug' })
+        } catch {
+          /* 记不下来也不挡这一轮 */
+        }
       }
+      pendingNudge = `［痕迹·兜底］上一轮改过 ${wrote.size} 个文件、没跑机器检查。说"好了/修好了/没问题"之前先调 trace_verify 挂检查；挂不上就在结论里明写"未验证"。不用回复本条。`
+    } else if (wrote.size > 0 && verified) {
+      pendingNudge = '' // 验过了，欠账销掉
     }
     resetTurn()
+    return result
+  })
+
+  // 三之二、兜底注入（classic 钩子，return 的是 ClassicResult）：
+  //  A. PostToolUse——本轮第一次真改了文件后贴一行（不进正文），一轮只贴一次（postInjected 拦复读）；
+  //  B. UserPromptSubmit——上轮欠账未验，雨的下一句话前面垫一行（不进正文），出手一次即清。
+  //  两处都只在欠账存在时出手，验过就闭嘴；注入失败静默跳过，绝不挡路。
+  on('classic.PostToolUse', async ($: any, e: any, next: any) => {
+    const result: any = await next(e)
+    try {
+      if (!postInjected && !e?.agentId && wrote.size > 0 && !verified) {
+        postInjected = true
+        const hookOut = { ...(result?.hookSpecificOutput ?? {}), additionalContext: [...(result?.hookSpecificOutput?.additionalContext ?? []), '［痕迹·兜底］本轮刚改过文件，说"好了/修好了/没问题"之前先调 trace_verify 挂机器检查；挂不上就明写"未验证"。不用回复本条。'] }
+        return { ...result, hookSpecificOutput: hookOut }
+      }
+    } catch {
+      /* 注入失败不挡结果 */
+    }
+    return result
+  })
+
+  on('classic.UserPromptSubmit', async ($: any, e: any, next: any) => {
+    const result: any = await next(e)
+    try {
+      const note = pendingNudge
+      pendingNudge = '' // 出手一次就清：提醒只贴一次，别变成复读机
+      if (!e?.agentId && note) {
+        const hookOut = { ...(result?.hookSpecificOutput ?? {}), additionalContext: [...(result?.hookSpecificOutput?.additionalContext ?? []), note] }
+        return { ...result, hookSpecificOutput: hookOut }
+      }
+    } catch {
+      /* 注入失败不挡这轮 */
+    }
     return result
   })
 
